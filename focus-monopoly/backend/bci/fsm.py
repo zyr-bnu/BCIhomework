@@ -37,6 +37,12 @@ class RollFSM:
         self.t_cool = float(c.get("t_cool_s", 1.5))
         self.sqi_min = float(c.get("sqi_min", 40.0))
         self.sigma_ref = float(c.get("sigma_ref", 10.0))
+        # Q 记满分的落点：默认就是归一化的专注锚点（75），不是 100。
+        self.q_hi = float(c.get("q_hi", 75.0))
+        cuts = c.get("dice_cuts")
+        # 必须是 5 个切点，否则骰面就不是 1–6 了，宁可用默认值
+        self.dice_cuts = (tuple(float(v) for v in cuts)
+                          if isinstance(cuts, (list, tuple)) and len(cuts) == 5 else None)
 
         self.th_enter = th_enter
         self.th_exit = th_exit
@@ -169,7 +175,8 @@ class RollFSM:
         else:
             result = scoring.compute(engaged, self.t_start, cross, cross,
                                      self.th_enter, self.th_exit,
-                                     self.t_min, self.t_max, self.sigma_ref)
+                                     self.t_min, self.t_max, self.sigma_ref,
+                                     q_hi=self.q_hi, cuts=self.dice_cuts)
 
         if overload and result.get("ok"):
             result["dice"] = min(5, result["dice"])
@@ -221,7 +228,8 @@ class RollFSM:
                 cross = self.cross_t if self.cross_t is not None else (self.last_t or 0.0)
                 partial = scoring.compute(self.buf, self.t_start, self.last_t or 0.0, cross,
                                           self.th_enter, self.th_exit,
-                                          self.t_min, self.t_max, self.sigma_ref)
+                                          self.t_min, self.t_max, self.sigma_ref,
+                                          q_hi=self.q_hi, cuts=self.dice_cuts)
                 p = partial.get("p", 0.0) if partial.get("ok") else 0.0
 
         return {

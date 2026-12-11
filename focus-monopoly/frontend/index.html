@@ -195,6 +195,8 @@
   .gline{display:flex;gap:10px;font-size:clamp(9px,.74vw,10.5px);color:#8a7c62;
     font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;}
   .gline b{color:#3c3428;font-weight:700;}
+  .gline .thsrc{color:#8f7a4e;border:1px solid rgba(150,132,96,.4);border-radius:9px;
+    padding:0 5px;font-size:clamp(8px,.66vw,9.5px);line-height:1.5;}
   .rollbtn{
     flex:0 0 auto;min-width:clamp(96px,10vw,132px);height:clamp(40px,5.2vh,54px);
     border-radius:12px;border:1px solid #8d7133;
@@ -435,6 +437,49 @@
 
   .foot{font-size:10.5px;color:var(--dim2);letter-spacing:.02em;}
   .foot kbd{font:inherit;border:1px solid var(--line);border-radius:4px;padding:0 5px;color:var(--dim);}
+
+  /* ---------- 开局前基线 ---------- */
+  .pglayer{
+    position:fixed;inset:0;z-index:120;display:none;
+    align-items:center;justify-content:center;
+    background:radial-gradient(900px 500px at 50% 30%, rgba(26,32,48,.96), rgba(8,10,14,.98));
+    backdrop-filter:blur(3px);
+  }
+  .pglayer.on{display:flex;}
+  .pgcard{
+    width:min(620px,92vw);background:var(--panel);border:1px solid var(--line);
+    border-radius:16px;padding:26px 30px 22px;
+    box-shadow:0 30px 90px rgba(0,0,0,.7), inset 0 0 0 1px rgba(255,255,255,.03);
+    display:flex;flex-direction:column;gap:14px;
+  }
+  .pgsteps{display:flex;gap:6px;}
+  .pgsteps i{
+    flex:1;height:3px;border-radius:2px;background:#2a3140;transition:.3s background;
+  }
+  .pgsteps i.done{background:rgba(217,164,65,.55);}
+  .pgsteps i.now{background:var(--gold);}
+  .pgtag{font-size:10.5px;letter-spacing:.16em;color:var(--dim2);text-transform:uppercase;}
+  .pgtitle{font-size:26px;font-weight:900;letter-spacing:.04em;color:#f3eee1;}
+  .pghint{font-size:13.5px;line-height:1.75;color:var(--dim);min-height:48px;}
+  .pgbar{height:8px;border-radius:4px;background:#20262f;overflow:hidden;border:1px solid var(--line);}
+  .pgbar i{display:block;height:100%;width:0;background:linear-gradient(90deg,#b1832c,#e9c46a);transition:width .18s linear;}
+  .pgrow{display:flex;align-items:baseline;gap:10px;}
+  .pgtimer{font-size:34px;font-weight:900;font-variant-numeric:tabular-nums;color:var(--gold);letter-spacing:.02em;}
+  .pgtimer small{font-size:12px;font-weight:500;color:var(--dim2);margin-left:6px;letter-spacing:.06em;}
+  .pglive{margin-left:auto;text-align:right;font-size:11px;color:var(--dim2);}
+  .pglive b{font-size:19px;color:#e7eaf2;font-variant-numeric:tabular-nums;margin-left:4px;}
+  .pgtip{font-size:11px;color:var(--dim2);border-top:1px solid var(--line);padding-top:10px;line-height:1.6;}
+  .pgres{display:grid;grid-template-columns:1fr 1fr;gap:8px 14px;font-size:12px;}
+  .pgres div{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 10px;}
+  .pgres span{display:block;font-size:10px;color:var(--dim2);letter-spacing:.08em;}
+  .pgres b{font-size:15px;font-variant-numeric:tabular-nums;}
+  .pgverdict{
+    font-size:12.5px;line-height:1.6;border-radius:8px;padding:9px 11px;
+    background:rgba(217,164,65,.08);border:1px solid rgba(217,164,65,.3);color:#e7d7a8;
+  }
+  .pgverdict.ok{background:rgba(63,174,116,.1);border-color:rgba(63,174,116,.35);color:#a7e3c1;}
+  .pgverdict.bad{background:rgba(221,95,88,.1);border-color:rgba(221,95,88,.35);color:#f0b3ae;}
+  .pgbtnrow{display:flex;gap:10px;justify-content:flex-end;}
 </style>
 </head>
 <body>
@@ -442,6 +487,13 @@
   <header>
     <div class="logo">专注力大富翁<small>FOCUS MONOPOLY · BEIJING</small></div>
     <div class="src" id="hSrc">连接中…</div>
+    <div class="rhud" id="rhud">
+      <span class="rk">ROUND</span>
+      <b id="rhNow">–</b><span class="rtot">/ <span id="rhMax">10</span></span>
+      <span class="rdots" id="rhDots"></span>
+      <span class="rsep"></span>
+      <span class="rsub" id="rhSub">未开局</span>
+    </div>
     <div class="spacer"></div>
     <button class="btn ghost" id="btnCalc">校准阈值</button>
     <button class="btn ghost" id="btnPoor">模拟接触不良</button>
@@ -454,6 +506,8 @@
 </div>
 
 <div class="modal-back" id="modalBack"><div class="modal" id="modalBox"></div></div>
+
+<div class="pglayer" id="pgLayer"><div class="pgcard" id="pgCard"></div></div>
 
 <div class="modal-back" id="logBack"><div class="modal logmodal" id="logBox"></div></div>
 
@@ -867,6 +921,40 @@ async function loadLog(){
 }
 
 /* ============================== 状态区 ============================== */
+/* 顶部常驻回合。回合语义对齐后端 engine._advance_turn：行动顺序就是 players
+   数组顺序，turn_idx 归零时 round+1，所以「本回合已行动人数」= 数组里排在
+   当前玩家之前、且还活着的人数。不额外请求后端。 */
+function paintRoundHud(game){
+  const setup = game.phase === "SETUP";
+  const over  = game.phase === "GAME_OVER";
+  const alive = game.players.filter(p => p.alive);
+  const pos   = game.players.findIndex(p => p.pid === game.current);
+  const done  = (setup || over) ? 0
+              : game.players.slice(0, Math.max(pos, 0)).filter(p => p.alive).length;
+  const mine  = !setup && !over && game.current === 0;
+
+  const sig = [game.phase, game.round, game.maxRounds, done, alive.length,
+               pos, mine ? 1 : 0].join("|");
+
+  repaint("rhud", sig, () => {
+    const el = $("rhud");
+    el.classList.toggle("mine", mine);
+    el.classList.toggle("over", over);
+    $("rhNow").textContent = setup ? "–" : game.round;
+    $("rhMax").textContent = game.maxRounds || 10;
+
+    $("rhDots").innerHTML = alive.map((p, i) =>
+      '<i class="' + ((over || i < done) ? "on" : "") + '"></i>').join("");
+
+    $("rhSub").textContent =
+        setup ? "选好回合数后开始"
+      : over  ? "对局结束"
+      : mine  ? (done ? "轮到你 · 已行动 " + done + "/" + alive.length
+                      : "轮到你行动")
+      : "本回合 " + done + "/" + alive.length + " 人已行动";
+  });
+}
+
 function paintStatus(game){
   $("rNow").textContent = game.phase === "SETUP" ? "–" : game.round;
   $("rMax").textContent = game.maxRounds || 10;
@@ -923,14 +1011,20 @@ function paintRoll(game, bci, eeg){
 
   // 专注度计量条
   const a = clamp(eeg.a || 0, 0, 100);
-  const te = bci.th_enter == null ? 60 : bci.th_enter;
-  const tx = bci.th_exit == null ? 50 : bci.th_exit;
+  const te = bci.th_enter == null ? 62.4 : bci.th_enter;
+  const tx = bci.th_exit == null ? 56.8 : bci.th_exit;
+  // 阈值来源：基线定的写「基线固定」，沿用上次的写「固定」，没量过基线就明说
+  const thSrc = bci.th_source === "baseline" ? "阈值·基线固定"
+              : bci.th_source === "fixed"    ? "阈值·固定"
+              : bci.th_source === "adaptive" ? "阈值·自适应"
+              : "阈值·默认";
   fill.style.width = a.toFixed(1) + "%";
   $("tickE").style.left = te.toFixed(1) + "%";
   $("tickX").style.left = tx.toFixed(1) + "%";
   fill.classList.toggle("low", a < tx);
   $("gLine").innerHTML = '专注度 <b>' + a.toFixed(0) + '</b>'
     + ' · θ进 <b>' + te.toFixed(0) + '</b> · θ出 <b>' + tx.toFixed(0) + '</b>'
+    + ' · <span class="thsrc">' + thSrc + '</span>'
     + (bci.phase === "ROLLING" ? ' · 已保持 <b>' + (bci.hold || 0).toFixed(1) + 's</b>' : '')
     + (eeg.sqi < 40 ? ' · 信号不稳' : '');
 
@@ -1055,6 +1149,24 @@ function bindModal(){
         post("/api/start", {rounds: selRounds});
         return;
       }
+      // 开局前基线：先记下回合数，基线做完再发 start
+      if(act === "pregame"){
+        if(ri){
+          const v = parseInt(ri.value, 10);
+          selRounds = clamp(isFinite(v) ? v : selRounds, 10, 99);
+        }
+        post("/api/pregame", {action:"start"});
+        return;
+      }
+      if(act === "skip_pregame"){
+        if(ri){
+          const v = parseInt(ri.value, 10);
+          selRounds = clamp(isFinite(v) ? v : selRounds, 10, 99);
+        }
+        post("/api/pregame", {action:"skip"});
+        post("/api/start", {rounds: selRounds});
+        return;
+      }
       if(act === "newgame"){ post("/api/reset", {}); return; }
       const idx = b.dataset.idx == null ? undefined : Number(b.dataset.idx);
       post("/api/action", idx == null ? {type:act} : {type:act, idx:idx});
@@ -1063,6 +1175,14 @@ function bindModal(){
 }
 
 function paintModals(game){
+  // 基线测量期间由全屏卡片接管：这时候不能让「选择回合数」的弹窗盖上去
+  const pg = S && S.pregame;
+  if(pg && (pg.active || (pg.done && game.phase === "SETUP"))){
+    if(modalSig){ modalSig = ""; }
+    if($("modalBack").classList.contains("on")) hideModal();
+    return;
+  }
+
   const myTurn = game.current === 0 && game.phase !== "GAME_OVER";
   let html = null;
 
@@ -1143,6 +1263,35 @@ function detectCosmetic(game){
 function modalSetup(game){
   if(selRounds == null) selRounds = game.maxRounds || 10;   // 默认沿用上一局
   selRounds = clamp(Math.round(selRounds), 10, 99);
+
+  /* 基线闸门：真机模式下后端不接受「没有本次基线」的开局，界面先把话说明白，
+     免得玩家点了没反应。基线就绪时显示它是几分钟前量的、阈值是多少。 */
+  const bl = (S && S.bci && S.bci.baseline) || null;
+  const ready = !!(bl && bl.ready);
+  const mustBase = !!(bl && bl.required && !bl.ready);
+  let tip;
+  if(ready){
+    const mins = Math.round((bl.age_s || 0) / 60);
+    tip = '<div class="mhint" style="margin-top:6px;color:#4f9c72">'
+      + '基线已就绪（' + (mins < 1 ? "刚刚" : mins + " 分钟前") + '）：θ进 <b>'
+      + Math.round(bl.enter) + '</b> · θ出 <b>' + Math.round(bl.exit)
+      + '</b>，本局固定不变。</div>';
+  }else if(mustBase){
+    tip = '<div class="mhint" style="margin-top:6px;color:#c8544d">'
+      + '这一局还没有基线。真机模式下阈值必须由当次基线决定，'
+      + '请先走完一次基线测量（静息 → 运动想象 → 心算）。</div>';
+  }else{
+    tip = '<div class="mhint" style="margin-top:6px;color:#8d95a8">'
+      + '开局前先做一次基线：静息 → 运动想象（左/右）→ 心算。<br>'
+      + '不做基线，专注度进度条没有锚点，骰点会失真。</div>';
+  }
+
+  const mainBtn = ready
+    ? '<button class="btn primary" data-act="start_game">开始对局</button>'
+      + '<button class="btn" data-act="pregame">重做基线</button>'
+    : '<button class="btn primary" data-act="pregame">开始基线测量</button>'
+      + (mustBase ? '' : '<button class="btn" data-act="skip_pregame">跳过，直接开局</button>');
+
   return '<div class="mtitle">专注力大富翁 · 北京</div>'
     + '<div class="msub">这一局打多少回合？</div>'
     + '<div class="roundinput">'
@@ -1151,7 +1300,8 @@ function modalSetup(game){
     +   '<span>回合</span>'
     + '</div>'
     + '<div class="mhint">可填 10 – 99；打满后按总资产排名</div>'
-    + '<div class="mrow"><button class="btn primary" data-act="start_game">开始对局</button></div>';
+    + tip
+    + '<div class="mrow">' + mainBtn + '</div>';
 }
 
 function modalBuy(game){
@@ -1182,7 +1332,9 @@ function modalUpgrade(game){
 function modalMiniAccept(game){
   const p = game.pending;
   const rules = p.game === "race"
-    ? '提示「想象左手 / 右手」，在 2–4 秒的想象期内完成它，小车就向对应车道移动一格。<br>躲开障碍，坚持 <b>20 秒</b>即胜利。无设备时用 <b>← →</b> 方向键。'
+    ? '先做一次「起步」运动想象：成功后才开始计时，失败可以重来，不算输。<br>'
+      + '之后照提示「想象左手 / 右手」，在 2–3 秒的想象期内完成，小车就向对应车道移动一格；'
+      + '躲开障碍，坚持 <b>20 秒</b>即胜利。<br>无设备时用 <b>← →</b> 方向键。'
     : '通过放松（提高前额 α）或专注，把自己这一侧的球往前推。<br>推过 <b>80%</b> 并保持 <b>5 秒</b>即胜利。无设备时按住 <b>空格</b>。';
   return '<div class="mtitle">' + p.title + '</div>'
     + '<div class="msub">小游戏 · 奖金 ' + money(p.reward) + ' · 失败无惩罚</div>'
@@ -1274,7 +1426,7 @@ function buildMini(mg){
   mgEls = {};
   if(mg.kind === "race"){
     card.innerHTML = '<div class="mgtitle">运动想象赛车</div>'
-      + '<div class="mgsub">照提示想象方向，小车会向对应车道移动一格；躲开障碍坚持 20 秒。</div>'
+      + '<div class="mgsub">先做一次「起步」想象成功，计时才开始；之后照提示换道躲障碍，坚持 20 秒。</div>'
       + '<div class="mgprompt" id="mgPrompt">准备</div>'
       + '<div class="track" id="track">'
       +   '<div class="lane" style="left:33.3%"></div><div class="lane" style="left:66.6%"></div>'
@@ -1312,19 +1464,31 @@ function drawRace(mg){
   const W = 360, laneW = W / (mg.lanes || 3);
   mgEls.car.style.left = ((mg.lane + 0.5) * laneW) + "px";
 
-  if(mg.phase === "prompt" || mg.phase === "imagery"){
-    mgEls.prompt.textContent = mg.promptDir < 0 ? "◀ 想象左手" : "想象右手 ▶";
-    mgEls.prompt.style.color = mg.phase === "imagery" ? "#e9f3ff" : "#9fb6d4";
+  const ph = mg.phase || "";
+  const dirTxt = mg.promptDir < 0 ? "◀ 想象左手" : "想象右手 ▶";
+  if(ph === "launch_prompt" || ph === "launch_imagery"){
+    // 起步：这次想象不算比赛进度，只决定什么时候开始计时
+    mgEls.prompt.textContent = (ph === "launch_prompt" ? "起步 · " : "起步 · 想象中 · ") + dirTxt;
+    mgEls.prompt.style.color = ph === "launch_imagery" ? "#ffd479" : "#9fb6d4";
+  }else if(ph === "prompt" || ph === "imagery"){
+    mgEls.prompt.textContent = dirTxt;
+    mgEls.prompt.style.color = ph === "imagery" ? "#e9f3ff" : "#9fb6d4";
+  }else if(ph === "cruise"){
+    mgEls.prompt.textContent = "稳住车道 · 下一辆马上来";
+    mgEls.prompt.style.color = "#9fb6d4";
   }else{
-    mgEls.prompt.textContent = mg.feedback === "ok" ? "✓ 到位" : "✗ 没到位";
-    mgEls.prompt.style.color = mg.feedback === "ok" ? "#7fd6a0" : "#e0827a";
+    mgEls.prompt.textContent = mg.feedback === "go" ? "✓ 起步成功，计时开始"
+      : (mg.feedback === "ok" ? "✓ 到位" : "✗ 没到位");
+    mgEls.prompt.style.color = (mg.feedback === "go" || mg.feedback === "ok")
+      ? "#7fd6a0" : "#e0827a";
   }
-  mgEls.prog.style.width = clamp(mg.t / mg.duration * 100, 0, 100) + "%";
+  const prog = mg.started ? clamp(mg.t / mg.duration * 100, 0, 100) : 0;
+  mgEls.prog.style.width = prog + "%";
 
   if(mg.feedback && mg.phase === "result"){
-    if(mgEls.fb.dataset.f !== String(mg.trials)){
-      mgEls.fb.dataset.f = String(mg.trials);
-      mgEls.fb.className = "fb " + mg.feedback;
+    if(mgEls.fb.dataset.f !== String(mg.trials) + mg.feedback){
+      mgEls.fb.dataset.f = String(mg.trials) + mg.feedback;
+      mgEls.fb.className = "fb " + (mg.feedback === "go" ? "ok" : mg.feedback);
     }
   }
 
@@ -1347,9 +1511,15 @@ function drawRace(mg){
   });
 
   const left = Math.max(0, mg.duration - mg.t);
-  mgEls.foot.innerHTML = '坚持 <b>' + left.toFixed(1) + '</b> / ' + mg.duration + ' 秒 · '
-    + '第 ' + (mg.trials || 0) + ' 次 · 成功 ' + (mg.hits || 0)
-    + (mg.source === "eeg" ? ' · 脑机驱动' : ' · 方向键');
+  if(!mg.started){
+    mgEls.foot.innerHTML = '起步中 · 第 ' + (mg.launchTries || 0) + ' 次尝试 · '
+      + '成功一次想象后开始计时';
+  }else{
+    mgEls.foot.innerHTML = '坚持 <b>' + left.toFixed(1) + '</b> / ' + mg.duration + ' 秒 · '
+      + '第 ' + (mg.trials || 0) + ' 次 · 成功 ' + (mg.hits || 0)
+      + ' · 失误 ' + (mg.misses || 0)
+      + (mg.source === "eeg" ? ' · 脑机驱动' : ' · 方向键');
+  }
 }
 
 function drawTug(mg){
@@ -1403,6 +1573,9 @@ function bindControls(){
     // 正在开局弹窗里输回合数时，别把按键当成游戏操作
     const tag = e.target && e.target.tagName;
     if(tag === "INPUT" || tag === "TEXTAREA") return;
+    // 基线测量期间不接受任何游戏输入：静息段里按住空格会把专注度顶上去，
+    // 量出来的「静息」就成了假的。
+    if(S && S.pregame && S.pregame.active) return;
     // 小游戏中方向键 = 变道
     if(S && S.game.phase === "MINIGAME" && S.minigame && S.minigame.kind === "race"){
       if(e.code === "ArrowLeft" || e.code === "ArrowRight"){
@@ -1446,6 +1619,113 @@ function bindControls(){
   window.addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(relayoutPawns, 120); });
 }
 
+/* ============================== 开局前基线 ============================== */
+let pgSig = "";
+const PG_STEPS = 8;
+const num = (v, d) => (v == null ? (d == null ? "—" : d) : Number(v));
+const sgn = v => (v == null ? "—" : (Number(v) > 0 ? "+" : "") + Number(v).toFixed(2));
+const pct = v => (v == null ? "—" : Number(v).toFixed(1) + "%");
+
+function pgHtml(pg, s){
+  // 步数以服务端为准（含休息段共 8 步，pause_s=0 时为 5 步），PG_STEPS 只是兜底
+  const n = Math.max(1, Number(pg.steps) || PG_STEPS);
+  const steps = Array.from({length: n}, (_, i) =>
+    '<i class="' + (i + 1 < pg.step ? "done" : (i + 1 === pg.step ? "now" : "")) + '"></i>').join("");
+
+  if(pg.done) return pgResultHtml(pg, steps);
+
+  const left = Math.max(0, Math.ceil(pg.duration - pg.elapsed));
+  return '<div class="pgsteps">' + steps + '</div>'
+    + '<div class="pgtag">第 ' + pg.step + ' / ' + pg.steps + ' 步 · '
+    +   (pg.raw ? "真实脑电" : "模拟源") + '</div>'
+    + '<div class="pgtitle">' + esc(pg.label) + '</div>'
+    + '<div class="pghint">' + esc(pg.hint) + '</div>'
+    + '<div class="pgrow"><div class="pgtimer"><span id="pgTime">' + left + '</span><small>秒</small></div>'
+    +   '<div class="pglive">当前专注度<b id="pgLive">' + Math.round(s.eeg.a || 0) + '</b></div></div>'
+    + '<div class="pgbar"><i id="pgBar" style="width:' + Math.round(pg.progress * 100) + '%"></i></div>'
+    + '<div class="pgtip">全程别说话、别动头、别咬牙。做不好也没关系，保持住就行。'
+    +   (pg.raw ? "" : "<br>当前是模拟源：只验证流程，不会产生锚点。") + '</div>';
+}
+
+function pgResultHtml(pg, steps){
+  const r = pg.result || {};
+  const okRaw = r.mode === "raw" && r.ok;
+  let body = "";
+
+  if(r.mode === "sim"){
+    body = '<div class="pgverdict">' + esc(r.verdict || "已跑完流程") + '</div>'
+      + (r.detail ? '<div class="pghint" style="min-height:0">' + esc(r.detail) + '</div>' : '');
+  }else if(!okRaw){
+    body = '<div class="pgverdict bad">' + esc(r.verdict || "基线未通过") + '</div>'
+      + (r.detail ? '<div class="pghint" style="min-height:0">' + esc(r.detail) + '</div>' : '')
+      + '<div class="pgtip">先看接触质量：多路同时顶到满量程，多半是参考 / GND 没接好；'
+      + '只有一路没信号，是那个电极没贴上。</div>';
+  }else{
+    const L = (r.mi || {}).left || {}, R = (r.mi || {}).right || {};
+    const cell = (k, v) => '<div><span>' + k + '</span><b>' + v + '</b></div>';
+    body = '<div class="pgres">'
+      + cell("静息 EI", sgn(r.ei_rest))
+      + cell("专注 EI", sgn(r.ei_focus))
+      + cell("信噪比", num(r.ratio, 0))
+      + cell("伪迹窗占比", Math.round(num(r.artifact_ratio, 0) * 100) + "%")
+      + cell("左手 → C4 的 μ 抑制", pct(L.C4_alpha))
+      + cell("右手 → C3 的 μ 抑制", pct(R.C3_alpha))
+      + cell("偏侧化 LI（左）", sgn(L.LI_alpha))
+      + cell("偏侧化 LI（右）", sgn(R.LI_alpha))
+      + '</div>'
+      + '<div class="pgverdict ok">' + esc(r.verdict || "") + '</div>';
+  }
+
+  return '<div class="pgsteps">' + steps + '</div>'
+    + '<div class="pgtag">基线完成 · ' + (r.mode === "raw" ? "已写入锚点" : "未写入锚点") + '</div>'
+    + '<div class="pgtitle">' + (okRaw ? "基线通过" : "基线结果") + '</div>'
+    + body
+    + '<div class="pgbtnrow">'
+    +   '<button class="btn" data-act="pg_restart">重做</button>'
+    +   '<button class="btn primary" data-act="pg_start">' + (okRaw ? "进入对局" : "仍要开局") + '</button>'
+    + '</div>';
+}
+
+function bindPregame(){
+  $("pgCard").querySelectorAll("[data-act]").forEach(b => {
+    b.onclick = () => {
+      const act = b.dataset.act;
+      if(act === "pg_restart") post("/api/pregame", {action: "start"});
+      else if(act === "pg_start") post("/api/start", {rounds: selRounds});
+    };
+  });
+}
+
+function paintPregame(s){
+  const pg = s.pregame;
+  const layer = $("pgLayer");
+  const show = !!pg && (pg.active || (pg.done && s.game.phase === "SETUP"));
+
+  if(!show){
+    if(layer.classList.contains("on")){
+      layer.classList.remove("on");
+      $("pgCard").innerHTML = "";
+      pgSig = "";
+    }
+    return;
+  }
+
+  const sig = [pg.phase, pg.done, pg.step, pg.raw, pg.result ? "R" : "-"].join(":");
+  if(sig !== pgSig){
+    pgSig = sig;
+    $("pgCard").innerHTML = pgHtml(pg, s);
+    layer.classList.add("on");
+    bindPregame();
+  }else{
+    const bar = $("pgBar");
+    if(bar) bar.style.width = Math.round(pg.progress * 100) + "%";
+    const tm = $("pgTime");
+    if(tm) tm.textContent = Math.max(0, Math.ceil(pg.duration - pg.elapsed));
+    const lv = $("pgLive");
+    if(lv) lv.textContent = Math.round(s.eeg.a || 0);
+  }
+}
+
 /* ============================== 主渲染 ============================== */
 function render(s){
   S = s;
@@ -1455,9 +1735,11 @@ function render(s){
   paintBoard(g);
   syncPawns(g);
   paintLog(g);
+  paintRoundHud(g);
   paintStatus(g);
   paintRoll(g, b, s.eeg);
   paintModals(g);
+  paintPregame(s);
   paintMiniGame(s);
   paintToasts(s.events);
 }

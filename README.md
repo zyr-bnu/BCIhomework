@@ -53,7 +53,16 @@ python .workbuddy/skills/bci-lab-onboard/scripts/lab.py anchor --bdf "D:/录制/
 |---|---|---|
 | `simulator` | ✅ 默认 | 空格蓄力模拟源，用于没有设备时的开发与演示 |
 | `bdf` | ✅ 可用 | 官方软件终端录制的 BDF 回放，走完整滤波→频带→EI→归一化链路 |
-| `hid` | ⛔ 待逆向 | 说明书未公开 HID 报告描述符，适配器只做枚举，解析留空并如实报错 |
+| `hid` | ✅ 已打通 | USB HID 直读：8 导 2000 Hz、24 位、帧格式 `55 seq 01 18 <24B> sum`，实测零丢帧 |
+
+HID 帧格式、采样率与幅值换算均在 `backend/acquisition/hid_device.py` 顶部记录，
+依据是 2026-12-04 对该设备的实测抓包（20000 帧校验全过、2000.0 Hz）。
+设备侧工具：
+
+```bash
+python -m backend.tools.calibrate_live watch          # 涂膏时看接触质量
+python -m backend.tools.calibrate_live run --rest 60 --focus 90   # 现场标定，写 local.json
+```
 
 上层（信号处理 / 状态机 / 计分 / 游戏）不感知数据来源，换设备时只替换 `backend/acquisition/` 下的适配器。
 

@@ -15,6 +15,11 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+# 两条锚点在 0–100 上的落点。阈值（θ进 / θ出）就按这条线取比例，
+# 所以基线一跑完，阈值也就固定下来了——中途不再随信号漂移。
+REST_SCORE = 40.0
+FOCUS_SCORE = 75.0
+
 
 @dataclass
 class Normalizer:
@@ -31,12 +36,12 @@ class Normalizer:
 
         if ei <= e_rest:
             span = max(2.0 * self.sd_rest, 0.05)
-            a = 40.0 * (ei - (e_rest - span)) / span
+            a = REST_SCORE * (ei - (e_rest - span)) / span
         elif ei <= e_focus:
-            a = 40.0 + 35.0 * (ei - e_rest) / (e_focus - e_rest)
+            a = REST_SCORE + (FOCUS_SCORE - REST_SCORE) * (ei - e_rest) / (e_focus - e_rest)
         else:
             k = max(2.0 * self.sd_focus, 0.05)
-            a = 75.0 + 25.0 * (1.0 - math.exp(-(ei - e_focus) / k))
+            a = FOCUS_SCORE + (100.0 - FOCUS_SCORE) * (1.0 - math.exp(-(ei - e_focus) / k))
 
         return float(max(0.0, min(100.0, a)))
 

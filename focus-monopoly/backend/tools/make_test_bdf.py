@@ -41,8 +41,17 @@ def _num(value: float, width: int) -> bytes:
 
 
 def write_bdf(path: str, signals: np.ndarray, labels: list[str], fs: float,
-              record_s: float = 1.0) -> None:
-    """signals: (n_channels, n_samples)，单位 µV。"""
+              record_s: float = 1.0,
+              phys_min: float | None = None,
+              phys_max: float | None = None) -> None:
+    """signals: (n_channels, n_samples)，单位 µV。
+
+    phys_min/max 是这条记录的量程，必须覆盖数据的实际幅度：
+    合成信号给 ±200 µV，真实放大器是 ±7487.27 µV（24 位满量程）。
+    量程给小了，所有超出部分会被 clip 在轨上——数据看起来"没报错"，但其实废了。
+    """
+    pmin = PHYS_MIN if phys_min is None else float(phys_min)
+    pmax = PHYS_MAX if phys_max is None else float(phys_max)
     ns = len(labels)
     n_total = signals.shape[1]
     spr = int(round(fs * record_s))              # samples per record per channel
@@ -75,8 +84,8 @@ def write_bdf(path: str, signals: np.ndarray, labels: list[str], fs: float,
     sig += field_block([_pad(lb, 16) for lb in labels], 16)
     sig += field_block([_pad("AgAgCl electrode", 80) for _ in labels], 80)
     sig += field_block([_pad("uV", 8) for _ in labels], 8)
-    sig += field_block([_num(PHYS_MIN, 8) for _ in labels], 8)
-    sig += field_block([_num(PHYS_MAX, 8) for _ in labels], 8)
+    sig += field_block([_num(pmin, 8) for _ in labels], 8)
+    sig += field_block([_num(pmax, 8) for _ in labels], 8)
     sig += field_block([_num(DIG_MIN, 8) for _ in labels], 8)
     sig += field_block([_num(DIG_MAX, 8) for _ in labels], 8)
     sig += field_block([_pad("HP:1Hz LP:100Hz N:50Hz", 80) for _ in labels], 80)
@@ -84,14 +93,14 @@ def write_bdf(path: str, signals: np.ndarray, labels: list[str], fs: float,
     sig += field_block([_pad("", 32) for _ in labels], 32)
     assert len(sig) == 256 * ns, len(sig)
 
-    scale = (DIG_MAX - DIG_MIN) / (PHYS_MAX - PHYS_MIN)
+    scale = (DIG_MAX - DIG_MIN) / (pmax - pmin)
     with open(path, "wb") as fh:
         fh.write(bytes(main))
         fh.write(bytes(sig))
         for r in range(n_records):
             chunk = signals[:, r * spr:(r + 1) * spr]
             for c in range(ns):
-                dig = np.clip(np.rint((chunk[c] - PHYS_MIN) * scale + DIG_MIN),
+                dig = np.clip(np.rint((chunk[c] - pmin) * scale + DIG_MIN),
                               DIG_MIN, DIG_MAX).astype(np.int32)
                 u = (dig & 0xFFFFFF).astype(np.uint32)
                 tri = np.empty((spr, 3), dtype=np.uint8)

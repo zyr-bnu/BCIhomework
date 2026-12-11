@@ -19,6 +19,11 @@
    一段从 θ_enter 爬到峰值的上升段，这段斜坡会让原始标准差异常大，
    于是 S 恒为 0——但「缓慢爬升」并不是不稳定，「抖动」才是。去趋势后
    S 度量的是叠加在趋势上的高频抖动，这才是这个分量想表达的东西。
+
+3. Q 的分母是「专注锚点 − θ_exit」而不是「100 − θ_exit」。归一化把个人的
+   专注锚点钉在 75 分，再往上只是指数饱和的虚荣分；拿 100 当满分会让
+   Q 永远摸到 0.4 上下，p 也就被压在 0.6 以下——骰点只剩 4、5 两档。
+   改成以 75 为 1.0，Q 才是「离自己的专注水平还有多远」的真实比例。
 """
 
 from __future__ import annotations
@@ -27,7 +32,9 @@ from typing import Iterable
 
 import numpy as np
 
-DICE_THRESHOLDS = (0.15, 0.30, 0.46, 0.62, 0.78)
+# 骰点分段（p 的累计切点）。默认宽松一档：4→5 的门槛从 0.62 降到 0.58，
+# 5→6 从 0.78 降到 0.74。切点可在 config.fsm.dice_cuts 里改。
+DICE_THRESHOLDS = (0.12, 0.26, 0.42, 0.58, 0.74)
 WEIGHTS = {"q": 0.45, "d": 0.35, "s": 0.12, "r": 0.08}
 
 LABELS = {1: "检定失败", 2: "勉强", 3: "合格", 4: "良好", 5: "优秀", 6: "完美"}
@@ -39,8 +46,15 @@ def _clamp(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
 
 def compute(buf: list[tuple[float, float, bool]], t_start: float, t_end: float,
             cross_t: float, th_enter: float, th_exit: float,
-            t_min: float, t_max: float, sigma_ref: float = 10.0) -> dict:
-    """buf: [(t, a, valid)]；cross_t: 首次跌破 θ_exit 的时刻。"""
+            t_min: float, t_max: float, sigma_ref: float = 10.0,
+            q_hi: float = 100.0,
+            cuts: Iterable[float] | None = None) -> dict:
+    """buf: [(t, a, valid)]；cross_t: 首次跌破 θ_exit 的时刻。
+
+    q_hi: Q 分量记满分的专注度（一般传专注锚点 75）。只影响 Q，不影响
+          谁会被判成「有效」——阈值仍然是 th_enter / th_exit。
+    cuts: 骰点前缀和切点，默认 DICE_THRESHOLDS。
+    """
     valid = [(t, a) for (t, a, ok) in buf if ok]
     duration = max(0.0, t_end - t_start)
 
@@ -50,7 +64,7 @@ def compute(buf: list[tuple[float, float, bool]], t_start: float, t_end: float,
 
     a_arr = np.array([a for _, a in valid], dtype=float)
     t_arr = np.array([t for t, _ in valid], dtype=float)
-    denom = max(1e-6, 100.0 - th_exit)
+    denom = max(1e-6, q_hi - th_exit)
     q = float(np.mean(np.clip((a_arr - th_exit) / denom, 0.0, 1.0)))
 
     d = _clamp((duration - t_min) / max(1e-6, t_max - t_min))
@@ -71,7 +85,8 @@ def compute(buf: list[tuple[float, float, bool]], t_start: float, t_end: float,
     r = _clamp((a_last - th_exit) / span)
 
     p = WEIGHTS["q"] * q + WEIGHTS["d"] * d + WEIGHTS["s"] * s + WEIGHTS["r"] * r
-    dice = 1 + sum(1 for th in DICE_THRESHOLDS if p >= th)
+    steps = tuple(cuts) if cuts else DICE_THRESHOLDS
+    dice = 1 + sum(1 for th in steps if p >= th)
 
     return {
         "ok": True,

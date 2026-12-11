@@ -34,3 +34,24 @@ def load(path: str | None = None) -> dict:
             with open(c, "r", encoding="utf-8") as f:
                 _merge(cfg, json.load(f))
     return copy.deepcopy(cfg)
+
+
+def update_local(updates: dict, path: str | None = None) -> str:
+    """把改动合并进 local.json（不存在就新建），返回文件路径。
+
+    基线锚点这类「本机实测」参数必须落盘：只改内存的话，进程一重启
+    又回到默认值，玩家会以为标定没生效。
+    """
+    p = path or os.path.join(_CFG_DIR, "local.json")
+    cur: dict[str, Any] = {}
+    if os.path.exists(p):
+        with open(p, "r", encoding="utf-8") as f:
+            try:
+                cur = json.load(f)
+            except json.JSONDecodeError:
+                cur = {}
+    _merge(cur, updates)
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(cur, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    return p

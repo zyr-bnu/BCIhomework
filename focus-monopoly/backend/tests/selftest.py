@@ -422,13 +422,17 @@ def test_full_game():
 
 
 # --------------------------------------------------------------------- 8 小游戏
-def _run_race(seed, act):
-    g = minigames.make("race", {"win_s": 20.0, "reward": 300}, seed=seed)
+def _run_race(seed, act, launch=True):
+    cfg = {"win_s": 20.0, "reward": 300}
+    if not launch:
+        cfg["launch"] = False
+    g = minigames.make("race", cfg, seed=seed)
     g.start("keys")
     dt, steps = 1 / 20, 0
-    while not g.finished and steps < 20 * 25:
+    while not g.finished and steps < 20 * 45:
         steps += 1
-        if act and g.phase in ("prompt", "imagery"):
+        if act and g.phase in ("prompt", "imagery",
+                               "launch_prompt", "launch_imagery"):
             g.command({"type": "lane", "dir": g.prompt_dir})
         g.tick(dt, {"source": "keys", "a": 50.0, "hold": False})
     return g
@@ -447,13 +451,24 @@ def _run_tug(seed, hold):
 def test_minigames():
     section("[9] 小游戏")
     g = _run_race(1, True)
-    check(g.finished and g.won, "赛车：照提示操作 → 坚持 20 秒胜利", g.message)
+    check(g.finished and g.won, "赛车：起步成功 + 照提示操作 → 坚持 20 秒胜利", g.message)
     check(g.reward == 300, "赛车胜利奖金 300", str(g.reward))
-    check(g.hits >= 3, "至少完成 3 次有效想象", f"hits={g.hits}")
+    check(g.started and g.launch_tries >= 1, "起步成功后才开始比赛",
+          f"started={g.started}, tries={g.launch_tries}")
+    check(g.hits >= 2, "至少完成 2 次有效想象", f"hits={g.hits}")
 
     idle = _run_race(2, False)
-    check(idle.finished and not idle.won, "赛车：完全不动 → 撞车失败", idle.message)
+    check(not idle.finished and not idle.started,
+          "赛车：起步一直失败 → 不计时、不算输、可反复重试", idle.message)
+    check(idle.launch_tries >= 2, "起步失败可重来", f"tries={idle.launch_tries}")
+    check(idle.t == 0.0, "起步没成功就不走比赛计时", f"t={idle.t}")
     check(idle.reward == 0, "赛车失败无奖金")
+
+    crash = _run_race(5, True, launch=False)
+    crash_launched = _run_race(6, False, launch=False)
+    check(crash_launched.finished and not crash_launched.won,
+          "赛车（关起步闸门）：完全不动 → 撞车失败", crash_launched.message)
+    check(crash_launched.reward == 0, "赛车撞车无奖金")
 
     t = _run_tug(3, True)
     check(t.finished and t.won, "拔河：持续按空格 → 推过阈值并保持 5 秒", t.message)

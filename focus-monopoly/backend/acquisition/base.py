@@ -44,6 +44,9 @@ class AttentionSample:
     sqi: float = 100.0  # 信号质量 0-100
     bands: dict = field(default_factory=dict)  # 可选：频带功率，供调试面板使用
     ei: float = 0.0   # 归一化前的原始参与度指数，仅用于调参与排查
+    # 可选：指定导联（默认 C3/C4）的频带功率。运动想象需要看
+    # 感觉运动区的 μ(8-13)/β(13-30) 去同步，而 EI 只用额区，取不到这层。
+    ch_bands: dict = field(default_factory=dict)
 
 
 class DeviceAdapter(abc.ABC):

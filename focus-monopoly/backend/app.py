@@ -28,6 +28,7 @@
     POST /api/start           开局（带所选回合数）
     GET  /api/log             完整对局记录（事件栏旁边的「全部记录」用）
     POST /api/calibrate       开始 / 取消校准
+    POST /api/pregame         开局前基线：开始 / 跳过
     POST /api/poor_contact    模拟电极接触不良
     POST /api/reset           重开一局
 """
@@ -49,10 +50,13 @@ from typing import Optional
 from . import minigames, settings
 from .acquisition.base import AttentionProvider, DeviceError
 from .acquisition.simulator import SpaceHoldSimulator
+from .bci import thresholds as th
 from .bci.calibrate import Calibrator, Stage
+from .bci.adaptive import AdaptiveThresholds
 from .bci.fatigue import Fatigue
 from .bci.fsm import Phase as FsmPhase
 from .bci.fsm import RollFSM
+from .bci.pregame import Pregame
 from .game.board import board_payload
 from .game.engine import PHASE_PLAYING, GameEngine
 
@@ -89,9 +93,21 @@ class Session:
         self.max_rounds_pref = int(cfg["game"].get("max_rounds", 10))
 
         self.fatigue = Fatigue(**_clean(cfg["fatigue"]))
-        self.base_enter = float(cfg["thresholds"]["default_enter"])
-        self.base_exit = float(cfg["thresholds"]["default_exit"])
+        # 阈值是固定的：基线跑完定一次（见 bci/thresholds.py），整局不再变动。
+        # 有 local.json 里固化的 fixed_* 就沿用，否则按锚点比例算出默认那一对。
+        self.base_enter, self.base_exit = th.resolve(cfg)
         self.fsm = RollFSM(cfg, self.base_enter, self.base_exit)
+
+        # 自适应阈值（见 bci/adaptive.py）。默认关闭；打开后行为回到「按最近
+        # 分布实时重算」，只适合自己玩，不适合做实验。
+        self.adapt = self._make_adaptive(cfg)
+        self.adapt_enter = self.base_enter
+        self.adapt_exit = self.base_exit
+        self._adapt_announced = False
+        # 这对阈值从哪来：fixed（local.json 固化）/ baseline（本次基线）/ default
+        self._th_source = "fixed" if (cfg["thresholds"].get("fixed_enter") is not None
+                                      and cfg["thresholds"].get("fixed_exit") is not None) \
+            else ("default" if self.adapt is None else "adaptive")
 
         ccal = cfg["calibration"]
         self.calib_cfg = ccal
@@ -104,6 +120,17 @@ class Session:
 
         self.provider, self.device_name, self.device_warning = self._make_device(cfg)
         self.adapter = self.provider.adapter
+
+        # 开局前基线：静息 → 运动想象（左/右）→ 专注。
+        # 模拟源会把时长缩到 1/4，只验证流程；真实设备才产出锚点。
+        self.pregame = Pregame(_clean(cfg.get("pregame", {}) or {}),
+                               raw=getattr(self.adapter, "kind", "index") == "raw")
+        self._pg_applied = True
+
+        # 本次进程内真正跑完并通过质量闸门的基线。阈值只能由它决定——
+        # local.json 里残留的 fixed_* 是上一局的值，不能悄悄当成这一局的。
+        self._baseline: Optional[dict] = None
+        self._mg_logged = False
 
         self.a = 35.0
         self.sqi = 96.0
@@ -125,6 +152,13 @@ class Session:
         self.ai_wait = self.ai_delay
         self.started = time.monotonic()
         self._t_prev = time.monotonic()
+        self._last_sample_t = time.monotonic()
+        self._stall_warned = False
+        # 丢帧监视：真实设备下持续丢帧，基本只有「另一个程序也在读这个 HID」一种解释
+        self._drop_t = 0.0
+        self._drop_reports0 = 0
+        self._drop_frames0 = 0
+        self._drop_warned = False
 
         # 小游戏：引擎只负责「什么时候开始 / 什么时候结算」，玩法本身
         # 由 backend/minigames 里的对象驱动，两边通过 phase 交接。
@@ -206,7 +240,9 @@ class Session:
                     return int(v, 0) if isinstance(v, str) else int(v)
 
                 adapter = JLEegHidAdapter(vid=_hex(dev.get("hid_vid")),
-                                          pid=_hex(dev.get("hid_pid")))
+                                          pid=_hex(dev.get("hid_pid")),
+                                          scale_uv=float(dev.get("hid_scale_uv", 0.000892578)),
+                                          flush_samples=int(dev.get("hid_flush_samples", 100)))
                 proc_cfg = {"primary_channels": ["F3", "F4"]}
                 proc_cfg.update(_clean(cfg["processing"]))
                 provider = AttentionProvider(adapter, SignalProcessor(proc_cfg))
@@ -214,6 +250,64 @@ class Session:
                 return provider, adapter.name, warn
             except Exception as exc:                      # noqa: BLE001
                 warn = f"真实设备未接通（{exc}），已回退到模拟源"
+                mode = "simulator"
+
+        if mode == "forward":
+            # 厂商软件主界面「数据转发」：填 127.0.0.1 + 端口，它把设备原始帧主动推过来。
+            # 本程序只监听，不配置设备、不做阻抗检测，所以两边可以同时开着。
+            try:
+                from .acquisition.forward import ForwardAdapter
+                from .processing.processor import SignalProcessor
+
+                adapter = ForwardAdapter(
+                    proto=str(dev.get("forward_proto", "auto")),
+                    host=str(dev.get("forward_host", "127.0.0.1")),
+                    port=int(dev.get("forward_port", 20000)),
+                    fs=float(dev.get("forward_fs", 2000.0)),
+                    scale_uv=float(dev.get("forward_scale_uv", 0.000892578)),
+                    byteorder=str(dev.get("forward_byteorder", "auto")),
+                    flush_samples=int(dev.get("forward_flush_samples", 100)),
+                    connect_wait_s=float(dev.get("forward_wait_s", 25.0)))
+                proc_cfg = {"primary_channels": ["F3", "F4"]}
+                proc_cfg.update(_clean(cfg["processing"]))
+                provider = AttentionProvider(adapter, SignalProcessor(proc_cfg))
+                provider.open()                            # 等转发数据，收不到在这里抛
+                warn = adapter.label_note
+                if getattr(adapter, "byteorder_conf", 1.0) < 0.2:
+                    # 字节序没法从数据自证时，照样出数，但必须让人知道这是「按默认处理」
+                    extra = (f"字节序只能按 {adapter.byteorder} 处理（信号太平，判断不了）；"
+                             "若波形明显不对，先查接触质量")
+                    warn = f"{warn}；{extra}" if warn else extra
+                return provider, adapter.name, warn
+            except Exception as exc:                      # noqa: BLE001
+                warn = f"数据转发未接通（{exc}），已回退到模拟源"
+                mode = "simulator"
+
+        if mode == "lsl":
+            # 厂商软件继续持有放大器并发流，本项目只做订阅端：
+            # 不碰设备状态，所以两边可以同时开（游戏 + 录制 + EEGLAB 都能收）。
+            try:
+                from .acquisition.lsl_stream import LslEegAdapter
+                from .processing.processor import SignalProcessor
+
+                adapter = LslEegAdapter(
+                    stream_name=dev.get("lsl_name"),
+                    stream_type=dev.get("lsl_type", "EEG"),
+                    resolve_timeout=float(dev.get("lsl_timeout_s", 5.0)),
+                    flush_samples=int(dev.get("lsl_flush_samples", 100)),
+                    unit=str(dev.get("lsl_unit", "uV")))
+                proc_cfg = {"primary_channels": ["F3", "F4"]}
+                proc_cfg.update(_clean(cfg["processing"]))
+                provider = AttentionProvider(adapter, SignalProcessor(proc_cfg))
+                provider.open()                            # 找不到流在这里抛
+                if not getattr(adapter, "labels_ok", True):
+                    # 通道名缺失时 processor 会退化成「全通道平均」，
+                    # 照样能算 EI，但已经不是额区指标了——不能悄悄发生
+                    warn = ("这个 LSL 流没给通道名，EI 会退化成全通道平均"
+                            "（不是 F3/F4 额区指标），结论里必须注明")
+                return provider, adapter.name, warn
+            except Exception as exc:                      # noqa: BLE001
+                warn = f"LSL 流未接通（{exc}），已回退到模拟源"
                 mode = "simulator"
 
         adapter = SpaceHoldSimulator(seed=cfg["device"].get("simulator_seed"), cfg=cfg)
@@ -258,19 +352,39 @@ class Session:
 
         with self.lock:
             self._drain_commands()
+
+            # 基线计时走 tick 的心跳，而不是跟着样本走：数据源一旦停流
+            # （BDF 放完、USB 掉线），跟样本计时会把界面永远卡在当前阶段。
+            if self.pregame.active:
+                self.pregame.tick(dt)
+
             sample = self.provider.poll()
             if sample is not None:
                 self._on_sample(sample, dt)
+            else:
+                self._check_stall(now)
+            self._watch_dropped(now)
+
+            if self.pregame.stage == "done" and not self._pg_applied:
+                self._apply_pregame()
+
             self._pump_minigame(dt)
             self._pump_ai(dt)
             self._publish(now)
 
     # ------------------------------------------------------------------ 采样
     def _on_sample(self, s, dt: float) -> None:
+        self._last_sample_t = time.monotonic()
+        self._stall_warned = False
         self.a = float(s.a)
         self.sqi = float(s.sqi)
         self.ei = float(getattr(s, "ei", float("nan")))
         self.curve.append((s.t, self.a))
+
+        # 基线测量期间，状态机完全不动：这几分钟的所有样本只喂给基线
+        if self.pregame.active:
+            self.pregame.add(s)
+            return
 
         self._watch_anchor_stuck()
 
@@ -286,6 +400,13 @@ class Session:
                 self.fsm.reset()
             self.armed = False
             return
+
+        # 自适应阈值的样本：闲着和检定中都要收。只看闲着的不行——坐着不动
+        # 时分布太窄，P80 与 P45 只差一两分；真正要量的是「用力能到多高、
+        # 松开能回多低」这个跨度，检定中的样本正好提供后半段。
+        if self.adapt is not None:
+            self.adapt.add(s.t, self.a, s.sqi >= self.fsm.sqi_min,
+                           effort=(self.fsm.phase == FsmPhase.ROLLING))
 
         # 武装之前不推进状态机：玩家可能还在读界面
         if not self.armed:
@@ -305,7 +426,7 @@ class Session:
             self.toast(f"{self.t_idle:.0f} 秒内未越过 θ进，本次掷骰未开始（不消耗回合）", "warn")
             return
 
-        th_e, th_x = self.fatigue.apply(self.base_enter, self.base_exit)
+        th_e, th_x = self._thresholds_live()
         self.fsm.set_thresholds(th_e, th_x)
 
         if self.fsm.phase == FsmPhase.ROLLING and s.sqi >= self.fsm.sqi_min:
@@ -313,6 +434,60 @@ class Session:
             self.fatigue.add_focus(dt, q)
 
         self._apply_events(self.fsm.update(s.t, self.a, s.sqi))
+
+    def _check_stall(self, now: float) -> None:
+        """数据源停流提醒。
+
+        基线期间尤其致命：界面在倒计时，实际一个样本都没进来，量出来的
+        「静息」是空的。与其让人对着走完的进度条困惑，不如直接说。
+        """
+        if not self.pregame.active or self._stall_warned:
+            return
+        if now - self._last_sample_t < 3.0:
+            return
+        self._stall_warned = True
+        self.toast("数据源 3 秒没有新样本：基线在空转，检查 USB / 回放文件是否结束", "warn")
+
+    def _watch_dropped(self, now: float) -> None:
+        """持续丢数据时提醒：这一路已经不完整了。
+
+        注意这里**不再**断言「HID 报告被两个程序分掉」——那条说法没有证据，
+        而且与实测相反：那次 8 导一起顶到满量程、速率掉到 1560 Hz，
+        帧序号却是零跳变、零校验错，说明我们一帧没丢，是设备自己被切了模式
+        （阻抗检测会往输入端注入测试电流）。两种情况必须分开：
+
+          丢帧率高        → 数据真的在少（别的程序在抢 / 发布端或网络在丢）
+          不丢帧但幅度怪  → 别去补导电膏，先查设备模式
+
+        本函数只管前者；后者交给接触判据与基线体检。
+        """
+        st = getattr(self.adapter, "stats", None)
+        if not isinstance(st, dict):
+            return
+        if now - self._drop_t < 10.0:
+            return
+
+        rep, drop = int(st.get("reports", 0)), int(st.get("dropped_frames", 0))
+        if self._drop_t == 0.0:                    # 第一轮只记基线
+            self._drop_t, self._drop_reports0, self._drop_frames0 = now, rep, drop
+            return
+
+        d_rep, d_drop = rep - self._drop_reports0, drop - self._drop_frames0
+        self._drop_t, self._drop_reports0, self._drop_frames0 = now, rep, drop
+
+        if "drop_ratio" in st:
+            # LSL 侧样本本身就是帧，比例由适配器按时间戳缺口算好
+            ratio = float(st["drop_ratio"])
+        else:
+            total = 2 * d_rep + d_drop             # HID 一条 64 字节报告含 2 帧
+            if total < 200:                        # 窗口太短不判，避开开流瞬间
+                return
+            ratio = d_drop / total if total > 0 else 0.0
+
+        if ratio > 0.05 and not self._drop_warned:
+            self._drop_warned = True
+            self.toast(f"丢数据 {ratio:.0%}：这一路已不完整（可能有别的程序在读同一设备，"
+                       f"或发布端/网络在丢包）。关掉其它占用者后重启本程序", "warn")
 
     def _watch_anchor_stuck(self) -> None:
         """raw 设备下专注度长期贴 0 或 100，几乎一定是 EI 锚点没标定。
@@ -364,6 +539,84 @@ class Session:
         q = "宽容模式（调节幅度偏小）" if r.get("quality") == "lenient" else "校准通过"
         self.toast(f"校准完成，{q}：θ_enter={self.base_enter:.0f}，θ_exit={self.base_exit:.0f}", "ok")
 
+    def _apply_pregame(self) -> None:
+        """基线跑完：把锚点装回处理链，并落盘到 local.json。
+
+        锚点只在 raw 路径下有意义——模拟源没有 EI，只有人造的 0–100，
+        硬套会把归一化器推到无意义的位置，所以模拟模式只报流程完成。
+        """
+        self._pg_applied = True
+        r = self.pregame.result or {}
+        # 任何一条不通过都意味着「本次没有可用基线」，必须把上一局的作废，
+        # 否则后面开局会拿着一套旧锚点当新基线用。
+        self._baseline = None
+        if not r or r.get("mode") != "raw":
+            self.toast("基线流程结束（模拟源，未写入锚点）", "warn")
+            return
+
+        anchors = r.get("anchors") or {}
+        if not anchors or not r.get("quality_ok", False):
+            self.toast(f"基线未通过：{r.get('verdict', '信号不足')}；"
+                       f"重做一次基线才能开局", "warn")
+            return
+
+        ei_rest = float(anchors["rest"])
+        ei_focus = float(anchors["focus"])
+        sd_rest = float(r.get("sd_rest", 0.25))
+        sd_focus = float(r.get("sd_focus", 0.20))
+
+        try:
+            from .processing.normalize import Normalizer
+            proc = getattr(self.provider, "processor", None)
+            if proc is not None:
+                proc.normalizer = Normalizer(ei_rest=ei_rest, ei_focus=ei_focus,
+                                             sd_rest=sd_rest, sd_focus=sd_focus)
+            settings.update_local({"processing": {
+                "ei_rest": round(ei_rest, 3),
+                "ei_focus": round(ei_focus, 3),
+                "sd_rest": round(sd_rest, 3),
+                "sd_focus": round(sd_focus, 3),
+            }})
+        except Exception:                     # noqa: BLE001
+            traceback.print_exc()
+            self.toast("锚点写入失败，本次对局沿用旧锚点", "warn")
+            return
+
+        # 阈值就在这一刻定死：锚点装进归一化器之后，40/75 这条标尺才代表
+        # 这个人，此时取比例才有意义。写回 local.json，重开一局也不再变。
+        try:
+            th_e, th_x = th.from_baseline(self.cfg)
+            self.base_enter, self.base_exit = th_e, th_x
+            self.adapt_enter, self.adapt_exit = th_e, th_x
+            self.fsm.set_thresholds(th_e, th_x)
+            settings.update_local({"thresholds": {"fixed_enter": th_e,
+                                                  "fixed_exit": th_x}})
+            self._th_source = "baseline"
+            # 记下「这一对阈值是哪一次基线量的」：开局闸门要看它，state 也要
+            # 把它和年龄一起报出来，界面上才能显示「基线 · 2 分钟前」。
+            self._baseline = {
+                "at": time.time(),
+                "enter": th_e,
+                "exit": th_x,
+                "ei_rest": ei_rest,
+                "ei_focus": ei_focus,
+                "ratio": float(r.get("ratio", 0.0) or 0.0),
+                "used": 0,
+            }
+            self.toast(f"阈值已按本次基线固定：θ进 {th_e:.0f} · θ出 {th_x:.0f}"
+                       f"（整局不再变动）", "ok")
+        except Exception:                     # noqa: BLE001
+            traceback.print_exc()
+
+        mi = r.get("mi") or {}
+        left = (mi.get("left") or {}).get("LI_alpha")
+        right = (mi.get("right") or {}).get("LI_alpha")
+        extra = ""
+        if left is not None and right is not None:
+            extra = f"；运动想象 LI 左 {left:+.2f} / 右 {right:+.2f}"
+        self.toast(f"基线完成：EI 静息 {ei_rest:+.2f} → 专注 {ei_focus:+.2f}"
+                   f"（信噪比 {r.get('ratio', 0):.1f}）{extra}", "ok")
+
     # ------------------------------------------------------------------ 武装
     def _arm(self) -> None:
         """点「开始掷骰」：进入记录状态。"""
@@ -413,6 +666,44 @@ class Session:
             self.fsm.reset()
             self.toast("已取消本次掷骰（不消耗回合）", "warn")
 
+    # ------------------------------------------------------------------ 自适应阈值
+    @staticmethod
+    def _make_adaptive(cfg: dict) -> Optional["AdaptiveThresholds"]:
+        t = cfg.get("thresholds", {})          # 注意别用 th，th 是 bci.thresholds 的别名
+        if not t.get("adaptive"):
+            return None
+        return AdaptiveThresholds(
+            window_s=float(t.get("adapt_window_s", 45.0)),
+            enter_pct=float(t.get("adapt_enter_pct", 80.0)),
+            exit_pct=float(t.get("adapt_exit_pct", 45.0)),
+            min_gap=float(t.get("adapt_min_gap", 8.0)),
+            max_gap=float(t.get("adapt_max_gap", 14.0)),
+            min_samples=int(t.get("adapt_min_samples", 60)),
+            effort_min=int(t.get("adapt_effort_min", 20)),
+            lo=float(t.get("adapt_lo", 25.0)),
+            hi=float(t.get("adapt_hi", 97.0)),
+        )
+
+    def _thresholds_live(self) -> tuple[float, float]:
+        """当前该用的 (θ进, θ出)：自适应值 + 疲劳抬升。
+
+        只在 IDLE 更新自适应值，检定中沿用上一次的结果——否则一次检定里的
+        上升段会把 θ进 自己推高，越玩越难起手。自适应还没攒够样本时退回
+        配置里的 base 阈值，行为与没开这个功能一致。
+        """
+        if self.adapt is None:
+            return self.fatigue.apply(self.base_enter, self.base_exit)
+
+        if self.fsm.phase == FsmPhase.IDLE:
+            got = self.adapt.compute()
+            if got is not None and got != (self.adapt_enter, self.adapt_exit):
+                self.adapt_enter, self.adapt_exit = got
+                if not self._adapt_announced:
+                    self._adapt_announced = True
+                    self.toast(f"已按你的实测分布接管阈值：θ进 {got[0]:.0f}、"
+                               f"θ出 {got[1]:.0f}", "info")
+        return self.fatigue.apply(self.adapt_enter, self.adapt_exit)
+
     # ------------------------------------------------------------------ 状态机事件
     def _apply_events(self, events: list[dict]) -> None:
         for ev in events:
@@ -424,6 +715,7 @@ class Session:
                 self.toast(f"已保持 {ev['elapsed']:.1f} 秒，再过 {left:.1f} 秒将强制落骰并封顶 5 点", "warn")
             elif ty == "roll_void":
                 self.toast(f"信号质量不足（有效率 {ev['valid_ratio']:.0%}），本次检定作废，不消耗回合", "warn")
+                self._rec_void(ev, "signal")
             elif ty == "roll_result":
                 self._on_roll(ev)
 
@@ -434,8 +726,10 @@ class Session:
 
         if reason in ("too_short", "no_valid_sample"):
             self.toast("专注保持不足 3 秒，未形成有效检定（不消耗回合）", "warn")
+            self._rec_void(ev, reason)
             return
         if not ev.get("ok") and reason != "aborted":
+            self._rec_void(ev, reason or "not_ok")
             return
 
         dice = int(ev.get("dice", 1))
@@ -461,9 +755,28 @@ class Session:
                     round_no=self.engine.round, turn_no=self.engine.turn_no,
                     th_enter=self.fsm.th_enter, th_exit=self.fsm.th_exit,
                     fatigue=self.fatigue.level,
+                    curve=ev.get("curve"),
                 )
             except Exception:                 # noqa: BLE001
                 traceback.print_exc()
+
+    def _rec_void(self, ev: dict, reason: str) -> None:
+        """把「没形成检定」的那一次也落到 jsonl（进不了 rolls 表）。"""
+        if self.recorder is None:
+            return
+        try:
+            self.recorder.log_void(
+                player=self.engine.current.name, reason=reason,
+                round_no=self.engine.round, turn_no=self.engine.turn_no,
+                detail={"p": ev.get("p"), "d": ev.get("d"), "s": ev.get("s"),
+                        "r": ev.get("r"), "duration": ev.get("duration"),
+                        "valid_ratio": ev.get("valid_ratio"),
+                        "th_enter": self.fsm.th_enter,
+                        "th_exit": self.fsm.th_exit,
+                        "phase": self.fsm.phase.value},
+            )
+        except Exception:                     # noqa: BLE001
+            traceback.print_exc()
 
     # ------------------------------------------------------------------ 小游戏
     def _pump_minigame(self, dt: float) -> None:
@@ -481,9 +794,13 @@ class Session:
             g.finish_minigame(False, 0, "小游戏未初始化")
             return
         if mg.finished:
+            # 先取回合信息再 finish：结算会把当前玩家推进到下一位，
+            # 那时候再读 g.current 就记到别人头上了。
+            who, rnd, turn = g.current.name, g.round, g.turn_no
             g.finish_minigame(mg.won, mg.reward, mg.message)
             kind = "ok" if mg.won else "info"
             self.toast(mg.message or ("小游戏成功" if mg.won else "小游戏失败"), kind)
+            self._log_minigame(mg, player=who, round_no=rnd, turn_no=turn)
             return
 
         obs = {
@@ -499,11 +816,40 @@ class Session:
             traceback.print_exc()
             g.finish_minigame(False, 0, "小游戏异常结束")
 
+    def _log_minigame(self, mg, *, player: str = "", round_no: int = 0,
+                      turn_no: int = 0) -> None:
+        """小游戏结算落盘：标量进 minigames 表，试次明细进 jsonl。"""
+        if self.recorder is None or self._mg_logged:
+            return
+        self._mg_logged = True
+        detail: dict = {}
+        fn = getattr(mg, "summary", None)
+        if callable(fn):
+            try:
+                detail = fn()
+            except Exception:                 # noqa: BLE001
+                traceback.print_exc()
+        try:
+            self.recorder.log_minigame(
+                kind=mg.kind, won=mg.won, reward=mg.reward,
+                duration=mg.t, trials=int(getattr(mg, "trials", 0) or 0),
+                hits=int(getattr(mg, "hits", 0) or 0),
+                misses=int(getattr(mg, "misses", 0) or 0),
+                launch_tries=int(detail.get("launch_tries", 0) or 0),
+                launch_s=float(detail.get("launch_s", 0.0) or 0.0),
+                crash=bool(getattr(mg, "crash", False)),
+                source=mg.source, message=mg.message, player=player,
+                round_no=round_no, turn_no=turn_no, detail=detail,
+            )
+        except Exception:                     # noqa: BLE001
+            traceback.print_exc()
+
     def _start_minigame(self, kind: str) -> None:
         try:
             cfg = self._mg_config(kind)
             seed = int(time.monotonic() * 1000) & 0x7FFFFFFF
             self.minigame = minigames.make(kind, cfg, seed=seed)
+            self._mg_logged = False
             self.minigame.start(self.mg_source)
         except Exception:                     # noqa: BLE001
             traceback.print_exc()
@@ -584,6 +930,21 @@ class Session:
             else:
                 self.toast("当前数据源不支持接触不良注入", "warn")
 
+        elif op == "pregame":
+            if cmd.get("action") == "start":
+                if self.pregame.active:
+                    self.toast("基线测量已经在跑，跟着屏幕提示做完", "warn")
+                    return
+                self.pregame.start()
+                self._pg_applied = False
+                self.armed = False
+                self.fsm.reset()
+                self.toast("基线测量开始：静息 → 运动想象 → 心算，全程别说话", "ok")
+            else:
+                self.pregame.skip()
+                self._pg_applied = True
+                self.toast("已跳过基线测量，锚点沿用上一次的", "warn")
+
         elif op == "calibrate":
             if cmd.get("action") == "start":
                 self.calibrator.start()
@@ -609,8 +970,56 @@ class Session:
         elif op == "reset":
             self._reset()
 
+    def _baseline_gate(self) -> tuple[bool, str]:
+        """开局闸门：真机模式必须用「本次基线」算出的阈值。
+
+        为什么要有这道闸门：归一化锚点和阈值都是从基线来的，跳过基线就等于
+        拿别人的标尺量自己。模拟/键盘源没有 EI，套上来只会让人没法演示，
+        所以直接放行。
+        """
+        if getattr(self.adapter, "kind", "index") != "raw":
+            return True, ""
+        th = self.cfg.get("thresholds", {}) or {}
+        if not th.get("require_baseline", True):
+            return True, ""
+        b = self._baseline
+        if b is None:
+            return False, ("真机模式要求先做基线：阈值必须由本次基线决定。"
+                           "点「开始基线测量」走完流程再开局。")
+        if b.get("used", 0) >= 1 and not th.get("reuse_baseline_across_games", False):
+            return False, ("上一局的基线已经用完。每局都要一套当次基线，"
+                           "请重做一次再开局（或把 reuse_baseline_across_games 改成 true）")
+        return True, ""
+
+    def _baseline_state(self) -> dict:
+        b = self._baseline
+        th = self.cfg.get("thresholds", {}) or {}
+        raw = getattr(self.adapter, "kind", "index") == "raw"
+        required = bool(raw and th.get("require_baseline", True))
+        reuse = bool(th.get("reuse_baseline_across_games", False))
+        if b is None:
+            return {"ready": False, "required": required, "at": None,
+                    "age_s": None, "enter": None, "exit": None, "used": 0,
+                    "reuse": reuse}
+        return {
+            "ready": bool(reuse or b.get("used", 0) < 1),
+            "required": required,
+            "at": round(b["at"], 1),
+            "age_s": round(max(0.0, time.time() - b["at"]), 1),
+            "enter": b["enter"], "exit": b["exit"],
+            "used": int(b.get("used", 0)),
+            "reuse": reuse,
+        }
+
     def _start_game(self, rounds) -> None:
         """开局：确定回合数并离开 SETUP。回合数由玩家手输，10–99。"""
+        if self.pregame.active:
+            self.toast("基线测量还没做完，先跟着屏幕走完再开局", "warn")
+            return
+        ok, why = self._baseline_gate()
+        if not ok:
+            self.toast(why, "warn")
+            return
         try:
             n = int(rounds) if rounds else self.max_rounds_pref
         except (TypeError, ValueError):
@@ -618,8 +1027,11 @@ class Session:
         n = max(10, min(99, n))
         if not self.engine.start_game(n):
             return                    # 已经在进行中，忽略重复点击
+        if self._baseline is not None:
+            self._baseline["used"] = int(self._baseline.get("used", 0)) + 1
         self.max_rounds_pref = n
         self.minigame = None
+        self._mg_logged = False
         self.armed = False
         self.fsm.reset()
         self.ai_timer = 0.0
@@ -656,11 +1068,17 @@ class Session:
     def _reset(self) -> None:
         self.engine = self._new_engine()
         self.minigame = None
+        self._mg_logged = False
         self.armed = False
         self.fatigue = Fatigue(**_clean(self.cfg["fatigue"]))
-        self.base_enter = float(self.cfg["thresholds"]["default_enter"])
-        self.base_exit = float(self.cfg["thresholds"]["default_exit"])
+        # 阈值仍是「锚点 × 比例」的函数，锚点没变，算出来的数自然一致；
+        # 但开局闸门会要求重做一次基线（除非 reuse_baseline_across_games）。
+        self.base_enter, self.base_exit = th.resolve(self.cfg)
         self.fsm = RollFSM(self.cfg, self.base_enter, self.base_exit)
+        self.adapt = self._make_adaptive(self.cfg)
+        self.adapt_enter = self.base_enter
+        self.adapt_exit = self.base_exit
+        self._adapt_announced = False
         self.calibrator = Calibrator(
             rest_s=float(self.calib_cfg["rest_s"]),
             focus_s=float(self.calib_cfg["focus_s"]),
@@ -668,6 +1086,12 @@ class Session:
         )
         self._calib_applied = True
         self.last_result = None
+        self.pregame.skip("新的一局：基线已重置")
+        self._pg_applied = True
+        # 「再来一局」也是新的一局：默认要求重做基线，阈值必须来自当次基线。
+        # 想一次基线连跑几局，把 reuse_baseline_across_games 改成 true。
+        if not self.cfg["thresholds"].get("reuse_baseline_across_games", False):
+            self._baseline = None
         self.curve.clear()
         self.ai_timer = 0.0
         self.ai_wait = self.ai_delay
@@ -699,12 +1123,16 @@ class Session:
                 **self.fsm.live(),
                 "fatigue": self.fatigue.to_dict(),
                 "calib": self.calibrator.to_dict(),
+                "adapt": (self.adapt.to_dict() if self.adapt is not None else None),
+                "th_source": self._th_source,     # baseline / fixed / default / adaptive
+                "baseline": self._baseline_state(),
                 "last": self.last_result,
                 "active": self._fsm_active(),
                 "armed": self.armed,
             },
             "game": g,
             "minigame": self.minigame.to_dict() if self.minigame is not None else None,
+            "pregame": self.pregame.to_dict(),
             "events": list(self.events)[-6:],
         }
         self.version += 1
@@ -822,6 +1250,8 @@ class Handler(BaseHTTPRequestHandler):
             s.cmds.put({"op": "start_game", "rounds": body.get("rounds")})
         elif p == "/api/calibrate":
             s.cmds.put({"op": "calibrate", "action": body.get("action", "start")})
+        elif p == "/api/pregame":
+            s.cmds.put({"op": "pregame", "action": body.get("action", "start")})
         elif p == "/api/poor_contact":
             s.cmds.put({"op": "poor_contact", "seconds": body.get("seconds", 2.0)})
         elif p == "/api/reset":
@@ -840,16 +1270,54 @@ class Handler(BaseHTTPRequestHandler):
 
 
 # ---------------------------------------------------------------------- 入口
+def _instance_on(host: str, port: int) -> Optional[str]:
+    """该端口上是否已经跑着一个**本程序**的实例？是则返回它的数据源名。
+
+    Windows 的 SO_REUSEADDR 允许第二个进程绑定同一个端口，http.server 默认就开着它。
+    于是一连点几下启动脚本，会得到好几个"都以为自己在服务"的进程：
+    浏览器连上哪个不确定，而真正拿到转发端口的可能恰恰不是浏览器那个 ——
+    现场表现就是"设备明明在转发，页面却显示模拟源"，极难自查。
+    所以启动前先问一次：已经有人占着 8777，就明确报错，让人先关掉旧窗口。
+    """
+    import http.client
+    try:
+        conn = http.client.HTTPConnection(host, port, timeout=0.8)
+        conn.request("GET", "/api/state")
+        resp = conn.getresponse()
+        body = resp.read(8192)
+        conn.close()
+    except Exception:
+        return None
+    if resp.status != 200:
+        return None
+    try:
+        js = json.loads(body.decode("utf-8", "ignore"))
+    except Exception:
+        return None
+    dev = js.get("device")
+    if not isinstance(dev, dict) or "pregame" not in js:
+        return None
+    return str(dev.get("name") or "unknown")
+
+
 def serve(cfg: Optional[dict] = None, open_browser: bool = True) -> None:
     cfg = cfg or settings.load()
-    session = Session(cfg)
-    Handler.session = session
 
     host = str(cfg["server"].get("host", "127.0.0.1"))
     port0 = int(cfg["server"].get("port", 8777))
 
+    # 先抢网页端口，再开设备适配器。
+    # 顺序很重要：反过来的话，重复启动的窗口会先把转发端口绑走，
+    # 于是"第二个窗口显示模拟源"，而数据其实进了另一个看不见的进程。
     httpd = None
     for port in range(port0, port0 + 12):
+        who = _instance_on(host, port)
+        if who is not None:
+            raise SystemExit(
+                f"端口 {port} 上已经有一个本程序在运行（数据源 {who}）。\n"
+                "  同一个端口不能再开第二个：Windows 允许两个进程绑同一端口，\n"
+                "  但只有一个能收到转发数据，浏览器连上哪个也不确定。\n"
+                "  请先关掉那个窗口（或结束它的 python 进程）再启动这一次。")
         try:
             httpd = ThreadingHTTPServer((host, port), Handler)
             break
@@ -858,6 +1326,9 @@ def serve(cfg: Optional[dict] = None, open_browser: bool = True) -> None:
     if httpd is None:
         raise SystemExit(f"端口 {port0}..{port0 + 11} 均被占用，请修改 config/default.json")
     httpd.daemon_threads = True
+
+    session = Session(cfg)
+    Handler.session = session
 
     threading.Thread(target=session.run, daemon=True).start()
 

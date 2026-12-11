@@ -1,14 +1,13 @@
 """HID 设备探测工具。
 
-用途：在还没打通 JL-EEG-NF-I 直读之前，先把「设备在不在」这件事确认掉。
-它会枚举本机所有 HID 设备，并按厂商/产品名里是否出现 EEG / JL / 杰联 等
-关键词做一次粗筛，同时打印一条明确的下一步指令。
+用途：确认「设备在不在」、「数据通不通」、「各导信号什么样」。
 
-    python -m backend.tools.probe_hid
-    python -m backend.tools.probe_hid --read 0x1234 0x5678   # 尝试读 10 秒原始报告
+    python -m backend.tools.probe_hid                  # 只枚举
+    python -m backend.tools.probe_hid --read 0x1234 0x5678   # 打印原始报告十六进制
+    python -m backend.tools.probe_hid --decode         # 用已破解的协议解 5 秒，看各导统计
 
-`--read` 只把原始字节以十六进制打印出来，不做任何解析——目的就是拿去和
-官方服务端的抓包结果对照，从而反推出报告格式。
+`--read` 只把原始字节打出来，不做解析——适合遇到新固件时从零对照。
+`--decode` 走 `acquisition.hid_device` 里的正式解析器，用来判断信号质不质量。
 """
 
 from __future__ import annotations
@@ -100,7 +99,8 @@ def read_raw(vid: int, pid: int, seconds: float = 10.0) -> int:
         dev.open(vid, pid)
     except Exception as exc:                      # noqa: BLE001
         print(f"打开失败：{exc}")
-        print("常见原因：官方服务端还占着设备（HID 独占），先把它关掉。")
+        print("常见原因：官方服务端还占着设备（它可能以独占方式打开），先把它关掉；")
+        print("           或者放大器没上电 / USB 线不支持数据传输。")
         return 1
 
     dev.set_nonblocking(1)
@@ -127,12 +127,60 @@ def read_raw(vid: int, pid: int, seconds: float = 10.0) -> int:
     return 0
 
 
+def decode_stream(seconds: float = 5.0) -> int:
+    """用正式解析器读一段，打印各导统计，判断信号质量。"""
+    import numpy as np
+
+    from ..acquisition.hid_device import CHANNELS, FS, JLEegHidAdapter
+
+    a = JLEegHidAdapter()
+    print(f"连接 VID={a.vid:#06x} PID={a.pid:#06x}，解码 {seconds:.0f} 秒…")
+    try:
+        a.open()
+    except Exception as exc:                      # noqa: BLE001
+        print(f"失败：{exc}")
+        return 1
+
+    rows = []
+    t0 = time.monotonic()
+    try:
+        while time.monotonic() - t0 < seconds:
+            f = a.poll()
+            if f is None:
+                time.sleep(0.005)
+                continue
+            rows.append(f.channels)
+    finally:
+        a.close()
+
+    if not rows:
+        print("没解出任何样本。")
+        return 1
+
+    x = np.concatenate(rows, axis=1)              # (8, n)
+    dur = x.shape[1] / FS
+    print(f"\n解出 {x.shape[1]} 个样本 / {dur:.2f} s  "
+          f"→ {x.shape[1]/dur:.0f} Hz   丢帧 {a.stats['dropped_frames']}  "
+          f"校验错 {a.stats['bad_checksum']}")
+    print("\n  导联      均值       标准差      峰峰值    最大绝对值")
+    for i, name in enumerate(CHANNELS):
+        col = x[i]
+        print(f"  {name:<6}{col.mean():>10.1f}{col.std():>11.1f}"
+              f"{np.ptp(col):>12.1f}{np.abs(col).max():>12.1f}")
+    print("\n提示：均值接近 ±7487 µV 或峰峰值接近 0 → 该导贴轨/脱落；"
+          "50 Hz 含量高 → 电极悬空（用 calibrate_live watch 看细节）。")
+    return 0
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="JL-EEG-NF-I HID 探测")
     ap.add_argument("--read", nargs=2, metavar=("VID", "PID"), help="尝试读取原始报告，十六进制或十进制")
     ap.add_argument("--seconds", type=float, default=10.0)
+    ap.add_argument("--decode", action="store_true", help="用已知协议解码并打印各导统计")
     args = ap.parse_args()
 
+    if args.decode:
+        sys.exit(decode_stream(args.seconds))
     if args.read:
         vid, pid = (int(x, 0) for x in args.read)
         sys.exit(read_raw(vid, pid, args.seconds))
